@@ -359,9 +359,16 @@ async function loadAllAssets(){
   ]);
 }
 
+/* ---------------------------- 头像图片(全局，供游戏内/菜单预览) ---------------------------- */
+let AV_IMG=null;
+function refreshAvatarImg(){
+  if(save.avatarData){ const im=new Image(); im.onload=()=>{AV_IMG=im;}; im.onerror=()=>{AV_IMG=null;}; im.src=save.avatarData; }
+  else AV_IMG=null;
+}
+
 /* ---------------------------- 音频管理 ---------------------------- */
 const Sound = {
-  ctx:null, chaseNode:null,
+  ctx:null, chaseNode:null, menuTimer:null,
   ensureCtx(){
     if(this.ctx) return this.ctx;
     try{ this.ctx = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ this.ctx=null; }
@@ -370,6 +377,7 @@ const Sound = {
   jingle(){ /* 内置迷你《恭喜发财》动机，缺mp3时的兜底 */
     if(save.muted) return;
     const ctx=this.ensureCtx(); if(!ctx) return;
+    if(ctx.state==='suspended'){ ctx.resume().catch(()=>{}); }
     const seq=[[523,.15],[587,.15],[659,.3],[523,.15],[659,.3],[784,.45]];
     let t=ctx.currentTime+0.02;
     for(const [f,d] of seq){
@@ -380,8 +388,17 @@ const Sound = {
       o.connect(g).connect(ctx.destination); o.start(t); o.stop(t+d+.02); t+=d;
     }
   },
+  startMenuLoop(){   /* 候场循环：有mp3放mp3，没有就循环内置小动机 */
+    this.stopMenuLoop();
+    const a = ASSETS['gongxicai'] && ASSETS['gongxicai'].audio;
+    if(a && !save.muted){
+      try{ a.loop=true; a.volume=.7; a.play().catch(()=>{}); this.chaseNode=a; }catch(e){}
+    }
+    if(!a && !save.muted){ this.jingle(); this.menuTimer=setInterval(()=>this.jingle(),1800); }
+  },
+  stopMenuLoop(){ if(this.menuTimer){ clearInterval(this.menuTimer); this.menuTimer=null; } },
   playBgm(key, loop){
-    this.stopBgm();
+    this.stopMenuLoop(); this.stopBgm();
     const a = ASSETS[key] && ASSETS[key].audio;
     if(a && !save.muted){
       try{ a.loop=!!loop; a.currentTime=0; a.volume=.7; a.play().catch(()=>this.jingle()); this.chaseNode=a; return; }
@@ -450,8 +467,9 @@ const $ = id => document.getElementById(id);
 function show(el){ el.classList.remove('hidden'); }
 function hide(el){ el.classList.add('hidden'); }
 function showScreen(id){
-  ['menu','shop','stats','result','pausePanel','help'].forEach(s=>{ const el=$(s); if(el) hide(el); });
-  if(id) show(id);
+  const el = (typeof id==='string') ? $(id) : id;   // 兼容传元素或id字符串
+  ['menu','shop','stats','result','pausePanel','help'].forEach(s=>{ const e=$(s); if(e) hide(e); });
+  if(el) show(el);
 }
 
 function startGame(){
@@ -587,17 +605,17 @@ function update(dt){
   }
 
   if(G.state==='ready'){
-    p.x += spd*dt;                    // 自动向右跑
-    G.cam = 0;                        // 固定镜头，能看到左边冰块的德华
+    p.x += spd*dt;                    // 自动向右跑（无需按移动键）
     physicsPlayer(dt);
-    if(p.x >= CFG.thawRunRatio*W) beginChase();
+    G.cam = Math.max(0, p.x - CFG.stageThawPx);   // 玩家屏幕位置封顶，能看到左边冰块的德华
+    if(p.x >= CFG.thawRunRatio*W + G.cam) beginChase();  // 跑到舞台中间时刚好解冻
   }
   else if(G.state==='chase'){
     p.x += spd*dt;
     physicsPlayer(dt);
     /* 视角锁定玩家在舞台中央 */
     G.cam = p.x - W*0.5;
-    /* 刘德华：基础速度与玩家一致；减速/冰冻/击退造成相对位移 */
+    /* 刘德华：基础速度与玩家一致；减速/冰冻/击退造成微小相对位移 */
     let lv = CFG.baseSpeed;
     if(L.frozen>0){ L.frozen-=dt; lv=0; }
     else if(L.knockback>0){ L.knockback-=dt; lv=-320; }
@@ -873,8 +891,8 @@ function drawFrozenLiu(x,y){
   cx.strokeStyle='#cfeeff'; cx.lineWidth=2; cx.stroke();
   if(asset){ cx.globalAlpha=.85; cx.drawImage(asset,x-22,y-92,44,88); cx.globalAlpha=1; }
   else { cx.save(); cx.translate(x,y); drawRunner('liu',0,0,0,false,true); cx.restore(); }
-  /* 冰裂纹随进度增加 */
-  const prog=clamp(G.player.x/(CFG.thawRunRatio*W),0,1);
+  /* 冰裂纹随解冻进度增加（跑到舞台中间时刚好100%） */
+  const prog=clamp((G.player.x-G.cam)/(CFG.thawRunRatio*W),0,1);
   cx.strokeStyle='rgba(255,255,255,'+(0.4+prog*0.6)+')'; cx.lineWidth=1.5;
   const cracks=Math.floor(prog*5)+1;
   for(let i=0;i<cracks;i++){ cx.beginPath(); cx.moveTo(x-20+i*8,y-90); cx.lineTo(x-14+i*8,y-50); cx.lineTo(x-22+i*8,y-10); cx.stroke(); }
@@ -916,13 +934,32 @@ function drawRunner(kind, x, y, anim, duck, isLiu){
     cx.strokeStyle='#222'; cx.lineWidth=1.5; cx.beginPath();cx.arc(-6,hy-3,4,0,6.28);cx.arc(6,hy-3,4,0,6.28);cx.moveTo(-2,hy-3);cx.lineTo(2,hy-3);cx.stroke();
     cx.fillStyle='#fff8'; cx.beginPath();cx.arc(-6,hy-3,3.4,0,6.28);cx.arc(6,hy-3,3.4,0,6.28);cx.fill();
     cx.fillStyle='#222'; cx.fillRect(-7,hy-4,2,2); cx.fillRect(5,hy-4,2,2);
-  } else {
-    /* worker / liu 人头 */
+  } else if(kind==='worker'){
+    /* 中年打工人：地中海发型 + 黑眼圈 + 公文包 */
     cx.fillStyle=headCol; cx.beginPath();cx.arc(0,hy,15,0,6.28);cx.fill();
-    if(kind==='worker'){ cx.fillStyle=hairCol; cx.beginPath();cx.arc(0,hy-2,15,Math.PI*1.15,Math.PI*1.85);cx.fill(); cx.fillStyle='#3a2b4a'; cx.fillRect(-9,hy+1,6,3); cx.fillRect(3,hy+1,6,3); }
-    else { cx.fillStyle=hairCol; cx.beginPath();cx.arc(0,hy-3,15,Math.PI,0);cx.fill(); cx.fillRect(-15,hy-4,4,8); cx.fillRect(11,hy-4,4,8); }
+    cx.strokeStyle=hairCol; cx.lineWidth=3;                 // 地中海：两侧残发，头顶光秃
+    cx.beginPath();cx.arc(0,hy-1,15,Math.PI*1.05,Math.PI*1.45);cx.stroke();
+    cx.beginPath();cx.arc(0,hy-1,15,Math.PI*1.55,Math.PI*1.95);cx.stroke();
+    cx.fillStyle='#4a3a5a'; cx.globalAlpha=.7;               // 黑眼圈
+    cx.beginPath();cx.ellipse(-6,hy+3,4,2.4,0,0,6.28);cx.fill();
+    cx.beginPath();cx.ellipse(6,hy+3,4,2.4,0,0,6.28);cx.fill();
+    cx.globalAlpha=1;
+    cx.fillStyle='#222'; cx.fillRect(-7,hy-1,3,3); cx.fillRect(4,hy-1,3,3);
+    cx.strokeStyle='#222'; cx.lineWidth=1.5; cx.beginPath();cx.moveTo(-4,hy+9);cx.lineTo(4,hy+8);cx.stroke(); // 苦瓜脸
+    cx.fillStyle='#6b4a2b'; cx.fillRect(12,-38,14,11);       // 公文包
+    cx.strokeStyle='#6b4a2b'; cx.lineWidth=2; cx.beginPath();cx.moveTo(19,-38);cx.lineTo(19,-42);cx.stroke();
+  } else if(kind==='liu'){
+    /* 刘德华：帅气偏分 + 麦克风 */
+    cx.fillStyle=headCol; cx.beginPath();cx.arc(0,hy,15,0,6.28);cx.fill();
+    cx.fillStyle=hairCol; cx.beginPath();cx.arc(0,hy-3,15,Math.PI,0);cx.fill();
+    cx.fillRect(-15,hy-4,4,10); cx.fillRect(11,hy-4,4,10);
     cx.fillStyle='#222'; cx.fillRect(-6,hy-1,3,3); cx.fillRect(3,hy-1,3,3);
-    cx.strokeStyle='#222'; cx.lineWidth=1.5; cx.beginPath(); cx.arc(0,hy+6,5,0,Math.PI); cx.stroke();
+    cx.strokeStyle='#222'; cx.lineWidth=1.5; cx.beginPath();cx.arc(0,hy+5,5,0.15,Math.PI-0.15);cx.stroke(); // 微笑
+    cx.fillStyle='#333'; cx.beginPath();cx.arc(14,-34,4,0,6.28);cx.fill();   // 麦克风
+    cx.fillRect(12.5,-32,3,10);
+  } else {
+    cx.fillStyle=headCol; cx.beginPath();cx.arc(0,hy,15,0,6.28);cx.fill();
+    cx.fillStyle='#222'; cx.fillRect(-6,hy-1,3,3); cx.fillRect(3,hy-1,3,3);
   }
   cx.restore();
 }
@@ -1052,12 +1089,30 @@ function drawRunnerOn(ctx,kind,sv){
   ctx.strokeStyle=bodyCol;ctx.lineWidth=6;ctx.beginPath();ctx.moveTo(-10,-46);ctx.lineTo(-16,-30);ctx.moveTo(10,-46);ctx.lineTo(16,-30);ctx.stroke();
   const hy=-64;
   if(kind==='me'){
-    if(sv.avatarData){ const im=new Image(); im.onload=()=>{ctx.save();ctx.beginPath();ctx.arc(0,hy,16,0,6.28);ctx.clip();ctx.drawImage(im,-16,hy-16,32,32);ctx.restore();}; im.src=sv.avatarData; }
+    /* 优先用已加载好的 AV_IMG，避免异步竞态 */
+    if(sv.avatarData && AV_IMG && AV_IMG.complete && AV_IMG.naturalWidth){
+      ctx.save();ctx.beginPath();ctx.arc(0,hy,16,0,6.28);ctx.clip();ctx.drawImage(AV_IMG,-16,hy-16,32,32);ctx.restore();
+      ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(0,hy,16,0,6.28);ctx.stroke();
+    } else if(sv.avatarData){
+      const im=new Image(); im.onload=()=>{ctx.save();ctx.beginPath();ctx.arc(0,hy,16,0,6.28);ctx.clip();ctx.drawImage(im,-16,hy-16,32,32);ctx.restore();}; im.src=sv.avatarData;
+    }
     else {ctx.fillStyle=headCol;ctx.beginPath();ctx.arc(0,hy,16,0,6.28);ctx.fill();ctx.fillStyle='#333';ctx.font='16px sans-serif';ctx.textAlign='center';ctx.fillText('🙂',0,hy+6);}
   } else if(kind==='pig'){
     ctx.fillStyle=headCol;ctx.beginPath();ctx.arc(0,hy,16,0,6.28);ctx.fill();
     ctx.fillStyle='#ff8fb8';ctx.beginPath();ctx.moveTo(-10,hy-12);ctx.lineTo(-4,hy-20);ctx.lineTo(-2,hy-10);ctx.fill();
-    ctx.strokeStyle='#222';ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(-6,hy-3,4,0,6.28);ctx.arc(6,hy-3,4,0,6.28);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(10,hy-12);ctx.lineTo(4,hy-20);ctx.lineTo(2,hy-10);ctx.fill();
+    ctx.fillStyle='#ff6f9c';ctx.beginPath();ctx.ellipse(0,hy+4,6,4,0,0,6.28);ctx.fill();
+    ctx.strokeStyle='#222';ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(-6,hy-3,4,0,6.28);ctx.arc(6,hy-3,4,0,6.28);ctx.moveTo(-2,hy-3);ctx.lineTo(2,hy-3);ctx.stroke();
+  } else if(kind==='worker'){
+    ctx.fillStyle=headCol;ctx.beginPath();ctx.arc(0,hy,15,0,6.28);ctx.fill();
+    ctx.strokeStyle=hairCol;ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(0,hy-1,15,Math.PI*1.05,Math.PI*1.45);ctx.stroke();
+    ctx.beginPath();ctx.arc(0,hy-1,15,Math.PI*1.55,Math.PI*1.95);ctx.stroke();
+    ctx.fillStyle='#4a3a5a';ctx.globalAlpha=.7;
+    ctx.beginPath();ctx.ellipse(-6,hy+3,4,2.4,0,0,6.28);ctx.fill();ctx.beginPath();ctx.ellipse(6,hy+3,4,2.4,0,0,6.28);ctx.fill();
+    ctx.globalAlpha=1;
+    ctx.fillStyle='#222';ctx.fillRect(-7,hy-1,3,3);ctx.fillRect(4,hy-1,3,3);
+    ctx.fillStyle='#6b4a2b';ctx.fillRect(12,-38,14,11);
   } else {
     ctx.fillStyle=headCol;ctx.beginPath();ctx.arc(0,hy,15,0,6.28);ctx.fill();
     ctx.fillStyle=hairCol;ctx.beginPath();ctx.arc(0,hy-3,15,Math.PI,0);ctx.fill();
@@ -1074,7 +1129,6 @@ function buyChar(c){
 }
 
 /* ---------------------------- 头像上传 ---------------------------- */
-let AV_IMG=null;
 const MAX_AVATAR_BYTES=2*1024*1024, MIN_PX=64, MAX_PX=1024;
 $('avatarFile').addEventListener('change',e=>{
   const f=e.target.files[0]; const msg=$('avatarMsg');
@@ -1153,9 +1207,9 @@ $('btnStats').onclick=()=>{ refreshStats(); showScreen($('stats')); };
 $('statsBack').onclick=()=>{ showScreen($('menu')); };
 $('btnHelp').onclick=()=>showScreen($('help'));
 $('helpBack').onclick=()=>showScreen($('menu'));
-$('btnResetSave').onclick=()=>{ if(confirm('确定清空所有存档？金币/等级/记录都会归零。')){ localStorage.removeItem(SAVE_KEY); save=loadSave(); persist(); $('muteBtn').textContent=save.muted?'🔇':'🔊'; refreshStats(); buildCharCards(); } };
+$('btnResetSave').onclick=()=>{ if(confirm('确定清空所有存档？金币/等级/记录都会归零。')){ localStorage.removeItem(SAVE_KEY); save=loadSave(); persist(); $('muteBtn').textContent=save.muted?'🔇':'🔊'; refreshAvatarImg(); drawAvatarPreview(); refreshStats(); buildCharCards(); } };
 $('againBtn').onclick=()=>{ showScreen(null); startGame(); };
-$('toMenuBtn').onclick=()=>{ G.state='menu'; hide($('stageWrap')); hide($('hud')); showScreen($('menu')); buildCharCards(); };
+$('toMenuBtn').onclick=()=>{ G.state='menu'; hide($('stageWrap')); hide($('hud')); showScreen('menu'); Sound.startMenuLoop(); buildCharCards(); };
 $('toShopBtn').onclick=()=>{ refreshShop(); showScreen($('shop')); };
 $('resumeBtn').onclick=togglePause;
 $('quitBtn').onclick=()=>{ G.paused=false; hide($('pausePanel')); endGame('quit'); };
@@ -1166,13 +1220,15 @@ $('quitBtn').onclick=()=>{ G.paused=false; hide($('pausePanel')); endGame('quit'
   resize();
   $('muteBtn').textContent=save.muted?'🔇':'🔊';
   $('startName').value=save.playerName||'';
+  refreshAvatarImg();          // 从存档恢复头像图片（游戏内/预览都能用）
   buildCharCards();
   drawAvatarPreview();
-  showScreen($('menu'));
-  /* 候场：打开网页直接放《恭喜发财》(浏览器需交互后才响，故首次点击/按键时补播) */
-  Sound.playBgm('gongxicai',true);
-  const kick=()=>{ if(G.state==='menu' && !save.muted && !(ASSETS['gongxicai']&&ASSETS['gongxicai'].ok)) Sound.jingle(); };
+  showScreen('menu');
+  /* 候场阶段：打开网页直接放《恭喜发财》。浏览器自动播放策略可能拦截，故首次交互时补播 */
+  Sound.startMenuLoop();
+  const kick=()=>{ if(G.state==='menu' && !save.muted) Sound.startMenuLoop(); };
   window.addEventListener('pointerdown',kick,{once:true});
+  window.addEventListener('keydown',kick,{once:true});
   loadAllAssets();
   requestAnimationFrame(loop);
 })();
